@@ -1,0 +1,8 @@
+fnc add(x, y) {
+    set result to x + y;
+    result
+}
+
+const result to add(10, 4);
+spam(result);
+set fork to 2

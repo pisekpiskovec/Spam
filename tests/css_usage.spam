@@ -1,0 +1,8 @@
+css User {
+	set raw_age to -1;
+	set _name to "anon";
+	set _token_ to "xyz";
+
+	spam("bad user")
+	set _active to 1;
+}
