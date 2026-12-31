@@ -130,7 +130,7 @@ def split_top_level_op(expr: str, op: str) -> tuple[str, str] | None:
                 depth_brace -= 1
             elif depth_paren == 0 and depth_brace == 0 and expr.startswith(op, i):
                 prev_ok = i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")
-                next_ok = (i + len(op) == n) or not (expr[i + len(op)].isalnum or expr[i + len(op)] == "_")
+                next_ok = (i + len(op) == n) or not (expr[i + len(op)].isalnum() or expr[i + len(op)] == "_")
                 if prev_ok and next_ok:
                     return expr[:i].strip(), expr[i + len(op):].strip()
         i += 1
@@ -140,7 +140,7 @@ def split_top_level_op(expr: str, op: str) -> tuple[str, str] | None:
 def parse_match_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | None) -> str:
     m = re.match(r'^match\s+(.+?)\s*\{(.*)$', expr, re.DOTALL)
     if not m or not m.group(2).rstrip().endswith("}"):
-        raise SyntaxError(f"Malformed match expression: {expr}")
+        raise SyntaxError(f"Malformed `match` expression: {expr}")
     target_raw = m.group(1).strip()
     body = m.group(2).rstrip()[:-1].strip()
 
@@ -210,9 +210,9 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
             lhs, rhs = split
             cl, _ = translate_expr(lhs, css_specs, current_css)
             cr, _ = translate_expr(rhs, css_specs, current_css)
-            lsh_str = lhs.startswith('"') and lhs.endswith('"')
-            rsh_str = rhs.startswith('"') and rhs.endswith('"')
-            if lsh_str or rsh_str:
+            lhs_str = lhs.startswith('"') and lhs.endswith('"')
+            rhs_str = rhs.startswith('"') and rhs.endswith('"')
+            if lhs_str or rhs_str:
                 call = f"__spam_matches_str({cl}, {cr})"
             else:
                 call = f"__spam_matches_num((int64_t)({cl}), (int64_t)({cr}))"
@@ -232,7 +232,7 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
             for a in args.split(","):
                 ca, _ = translate_expr(a, css_specs, current_css)
                 c_args.append(ca)
-        return f"{method}_on_{obj}({', '.join(c_args)})", False
+        return f"{method}_on_self({', '.join(c_args)})", False
 
     # Cast: "hello" as nun8 or 999 as nun8
     m_cast = re.match(r'^(.*)\s+as\s+(nun8|tmf|aoc)$', expr)
@@ -256,8 +256,9 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
 
     # Division and modulo
     for op, fn in [("/", "__div_spam"), ("%", "__mod_spam")]:
-        if f" {op} " in expr:
-            lhs, rhs = expr.split(f" {op} ", 1)
+        split = split_top_level_op(expr, op)
+        if split:
+            lhs, rhs = split
             cl, _ = translate_expr(lhs, css_specs, current_css)
             cr, is_null = translate_expr(rhs, css_specs, current_css)
             return f"{fn}({cl}, {cr}, {'true' if is_null else 'false'})", False
@@ -268,7 +269,7 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
 def parse_step_header(header: str, css_specs: dict[str, CssSpec], current_css: str | None) -> str:
     # step-by-step (i from A [included] until B [included])
     m = re.match(
-        r'^(\w+)\s+from\s+(.+?)\s+(included\s+)?until\s(.+?)(?:\s+(included))?$',
+        r'^(\w+)\s+from\s+(.+?)\s+(included\s+)?until\s+(.+?)(?:\s+(included))?$',
         header.strip(),
     )
     if not m:
@@ -287,7 +288,9 @@ def check_private_access(stmt: str, css_specs: dict[str, CssSpec], current_css: 
         if current_css != obj:
             for spec in css_specs.values():
                 if any(f.visibility == "private" and f.c_name == prop for f in spec.fields):
-                    raise SyntaxError(f"Spam compile error: private field '{prop}' cannot be accessed outside '{spec.name}'.")
+                    raise SyntaxError(
+                        f"Spam compile error: private field '{prop}' cannot be accessed outside '{spec.name}'."
+                    )
 
 
 def parse_params(params: str) -> str:
@@ -370,7 +373,7 @@ def compile_spam_to_c(source: str) -> str:
             continue
 
         # Conditional loop: as-long-as (cond) {
-        m_while = re.match(r'^as-long-as\*\((.+)\)\s*\{$', line)
+        m_while = re.match(r'^as-long-as\s*\((.+)\)\s*\{$', line)
         if m_while:
             cond_c, _ = translate_expr(m_while.group(1), css_specs, active_css.name if active_css else None)
             buf = current_buf()
@@ -428,7 +431,7 @@ def compile_spam_to_c(source: str) -> str:
 
         check_private_access(stmt, css_specs, active_css.name if active_css else None)
 
-        # Bindings with value
+        # Binding with value
         m_bind = re.match(r'^(const|set)\s+(\w+)\s+to\s+(.+)$', stmt)
         if m_bind:
             kw, raw_name, rhs = m_bind.groups()
@@ -450,13 +453,13 @@ def compile_spam_to_c(source: str) -> str:
             target.append(f"{indent}{const_kw}{c_type} {raw_name} = {c_rhs};")
             if not scope_stack:
                 if c_type in ("int64_t", "int8_t"):
-                    target.append(f"{indent}__last_assigned = {raw_name}; __has_assigned_num = true;")
+                    target.append(f"{indent}__last_assigned = {raw_name}; __has_last_assigned_num = true;")
                 else:
-                    target.append(f"{indent}__has_assigned_num = false;")
+                    target.append(f"{indent}__has_last_assigned_num = false;")
 
             if not has_semi:
                 if not scope_stack:
-                    target.append(f"{indent}__has_assigned_num ? (int)__last_assigned : 0;")
+                    target.append(f"{indent}return __has_last_assigned_num ? (int)__last_assigned : 0;")
                 elif in_func:
                     target.append(f"{indent}return {raw_name};")
             continue
@@ -490,7 +493,7 @@ def compile_spam_to_c(source: str) -> str:
         if in_css_ctor:
             target.append(f"{indent}(void)({c_expr});")
             if not has_semi:
-                ctor_lines.append(f"{indent}return self;")
+                target.append(f"{indent}return self;")
             continue
 
         if not has_semi:
