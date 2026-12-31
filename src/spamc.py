@@ -81,6 +81,41 @@ static bool __spam_matches_str(const char *a, const char *b) {
 """
 
 
+def strip_spam_comment(line: str) -> str:
+    """Strip `==` comments outside string literals."""
+    in_str = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == '"' and (i == 0 or line[i - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str and line.startswith("==", i):
+            return line[:i]
+        i += 1
+    return line
+
+
+def preprocess_source(source: str) -> list[str]:
+    """Strip `==` comments and join lines ending with \\ (outside strings)."""
+    merged: list[str] = []
+    buf = ""
+    for raw_line in source.splitlines():
+        cleaned = strip_spam_comment(raw_line).rstrip()
+        if not cleaned and not buf:
+            continue
+        if cleaned.endswith("\\"):
+            buf += cleaned[:-1].rstrip() + " "
+            continue
+        line = (buf + " " + cleaned).strip() if buf else cleaned.strip()
+        buf = ""
+        if line:
+            merged.append(line)
+    if buf.strip():
+        merged.append(buf.strip())
+    return merged
+
+
 def classify_field_name(raw_name: str) -> tuple[str, str]:
     """
     _x  -> ("x", "public")
@@ -150,7 +185,7 @@ def parse_match_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str 
     arms: list[tuple[str, str]] = []
     for raw_line in body.splitlines():
         ln = raw_line.strip()
-        if not ln or ln.startswith("//"):
+        if not ln:
             continue
         if ln.endswith(";"):
             ln = ln[:-1].strip()
@@ -293,10 +328,11 @@ def check_private_access(stmt: str, css_specs: dict[str, CssSpec], current_css: 
                     )
 
 
-def parse_params(params: str) -> str:
+def parse_params(params: str) -> tuple[str, dict[str, str]]:
     if not params.strip():
-        return ""
+        return "", {}
     out = []
+    param_types: dict[str, str] = {}
     for p in params.split(","):
         p = p.strip()
         pm = re.match(r'^(\w+)\s+as\s+(nun8|tmf|aoc)$', p)
@@ -304,21 +340,26 @@ def parse_params(params: str) -> str:
             pname, pty = pm.groups()
             ctype = {"nun8": "int8_t", "tmf": "bool", "aoc": "const char*"}[pty]
             out.append(f"{ctype} {pname}")
+            param_types[pname] = ctype
         else:
             out.append(f"int64_t {p}")
-    return ", ".join(out)
+            param_types[p] = "int64_t"
+    return ", ".join(out), param_types
 
 
 def compile_spam_to_c(source: str) -> str:
-    lines = [ln.strip() for ln in source.splitlines()]
+    lines = preprocess_source(source)
     css_specs: dict[str, CssSpec] = {}
     free_funcs: list[str] = []
     main_body: list[str] = []
 
     i = 0
     scope_stack: list[tuple[str, CssSpec | None, list[str]]] = []
-    # Each entry: (kind, css_spec_or_none, lines_buf)
-    # kind in {"fnc", "css", "css_fnc", "loop"}
+    top_types: dict[str, str] = {}
+    top_consts: set[str] = set()
+    type_stack: list[dict[str, str]] = []
+    const_stack: list[set[str]] = []
+
     ctor_lines: list[str] = []
     css_method_defs: list[str] = []
     active_css: CssSpec | None = None
@@ -331,11 +372,21 @@ def compile_spam_to_c(source: str) -> str:
     def current_indent() -> str:
         return "    " * (1 + len(scope_stack))
 
+    def lookup_var_type(name: str) -> str | None:
+        for scope_types in reversed(type_stack):
+            if name in scope_types:
+                return scope_types[name]
+        return top_types.get(name)
+
+    def lookup_is_const(name: str) -> bool:
+        for scope_consts in reversed(const_stack):
+            if name in scope_consts:
+                return True
+        return name in top_consts
+
     while i < len(lines):
         line = lines[i]
         i += 1
-        if not line or line.startswith("=="):
-            continue
 
         # Start css block: css Name {
         m_css = re.match(r'^css\s+(\w+)\s*\{$', line)
@@ -346,6 +397,8 @@ def compile_spam_to_c(source: str) -> str:
             ctor_lines = [f"{name} {name}_new(void) {{", f"    {name} self = {{0}};"]
             css_method_defs = []
             scope_stack.append(("css", active_css, ctor_lines))
+            type_stack.append({})
+            const_stack.append(set())
             continue
 
         # Start function (top-level or inside css)
@@ -353,7 +406,7 @@ def compile_spam_to_c(source: str) -> str:
         if m_fn and (not scope_stack or (len(scope_stack) == 1 and scope_stack[-1][0] == "css")):
             fname, ret_ty, params = m_fn.groups()
             c_ret = {"aoc": "const char*", "tmf": "bool", "nun8": "int8_t"}.get(ret_ty or "", "int64_t")
-            c_params = parse_params(params)
+            c_params, param_types = parse_params(params)
             if scope_stack and scope_stack[-1][0] == "css" and active_css is not None:
                 self_param = f"{active_css.name} *self"
                 full_params = f"{self_param}, {c_params}" if c_params else self_param
@@ -363,6 +416,8 @@ def compile_spam_to_c(source: str) -> str:
             else:
                 buf = [f"{c_ret} {fname}({c_params}) {{"]
                 scope_stack.append(("fnc", None, buf))
+            type_stack.append(dict(param_types))
+            const_stack.append(set())
             continue
 
         # Infinite loop: merry-go-round {
@@ -370,6 +425,8 @@ def compile_spam_to_c(source: str) -> str:
             buf = current_buf()
             buf.append(f"{current_indent()}for (;;) {{")
             scope_stack.append(("loop", active_css, buf))
+            type_stack.append({})
+            const_stack.append(set())
             continue
 
         # Conditional loop: as-long-as (cond) {
@@ -379,6 +436,8 @@ def compile_spam_to_c(source: str) -> str:
             buf = current_buf()
             buf.append(f"{current_indent()}while ({cond_c}) {{")
             scope_stack.append(("loop", active_css, buf))
+            type_stack.append({})
+            const_stack.append(set())
             continue
 
         # Counted loop: step-by-step (...) {
@@ -388,11 +447,17 @@ def compile_spam_to_c(source: str) -> str:
             buf = current_buf()
             buf.append(f"{current_indent()}{for_hdr} {{")
             scope_stack.append(("loop", active_css, buf))
+            type_stack.append({})
+            const_stack.append(set())
             continue
 
         # Closing brace
         if line == "}" and scope_stack:
             kind, _, buf = scope_stack.pop()
+            if type_stack:
+                type_stack.pop()
+            if const_stack:
+                const_stack.pop()
             if kind == "loop":
                 buf.append(f"{current_indent()}}}")
             elif kind == "fnc":
@@ -450,9 +515,28 @@ def compile_spam_to_c(source: str) -> str:
                     target.append(f"{indent}return self;")
                 continue
 
-            target.append(f"{indent}{const_kw}{c_type} {raw_name} = {c_rhs};")
+            existing_type = lookup_var_type(raw_name)
+            if existing_type is not None:
+                if kw == "const" or lookup_is_const(raw_name):
+                    raise SyntaxError(f"Spam compile error: cannot reassign `const` '{raw_name}'.")
+                if existing_type == "int8_t" and not c_rhs.startswith("__to_nun8("):
+                    c_rhs = f"__to_nun8((int64_t)({c_rhs}))"
+                target.append(f"{indent}{raw_name} = {c_rhs};")
+                eff_type = existing_type
+            else:
+                target.append(f"{indent}{const_kw}{c_type} {raw_name} = {c_rhs};")
+                if type_stack:
+                    type_stack[-1][raw_name] = c_type
+                    if kw == "const":
+                        const_stack[-1].add(raw_name)
+                else:
+                    top_types[raw_name] = c_type
+                    if kw == "const":
+                        top_consts.add(raw_name)
+                eff_type = c_type
+
             if not scope_stack:
-                if c_type in ("int64_t", "int8_t"):
+                if eff_type in ("int64_t", "int8_t"):
                     target.append(f"{indent}__last_assigned = {raw_name}; __has_last_assigned_num = true;")
                 else:
                     target.append(f"{indent}__has_last_assigned_num = false;")
@@ -484,6 +568,14 @@ def compile_spam_to_c(source: str) -> str:
 
             const_kw = "const " if kw == "const" else ""
             target.append(f"{indent}{const_kw}{c_type} {raw_name} = {init_val};")
+            if type_stack:
+                type_stack[-1][raw_name] = c_type
+                if kw == "const":
+                    const_stack[-1].add(raw_name)
+            else:
+                top_types[raw_name] = c_type
+                if kw == "const":
+                    top_consts.add(raw_name)
             if not has_semi:
                 target.append(f"{indent}return 0;")
             continue
