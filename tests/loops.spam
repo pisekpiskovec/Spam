@@ -1,0 +1,16 @@
+set count to 0;
+as-long-as (count matchesnt 3) {
+	set count to count + 1;
+}
+
+step-by-step (i from 0 until 3 included) {
+	set tag to match i {
+		0 => 10;
+		2 => 20;
+		_ => 1;
+	};
+	spam(tag);
+}
+
+set check to null matches 0;
+spam(check);

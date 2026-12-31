@@ -48,3 +48,13 @@ static int64_t __mod_spam(int64_t a, int64_t b, bool b_is_null) {
     if (b == 0) return a;
     return a % b;
 }
+
+static bool __spam_matches_num(int64_t a, int64_t b) {
+    return a == b;
+}
+
+static bool __spam_matches_str(const char *a, const char *b) {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return strcmp(a, b) == 0;
+}

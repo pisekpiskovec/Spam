@@ -68,6 +68,16 @@ static int64_t __mod_spam(int64_t a, int64_t b, bool b_is_null) {
     if (b == 0) return a;
     return a % b;
 }
+
+static bool __spam_matches_num(int64_t a, int64_t b) {
+    return a == b;
+}
+
+static bool __spam_matches_str(const char *a, const char *b) {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return strcmp(a, b) == 0;
+}
 """
 
 
@@ -86,6 +96,10 @@ def classify_field_name(raw_name: str) -> tuple[str, str]:
 
 def infer_c_type(rhs: str) -> str:
     rhs = rhs.strip()
+    if rhs.startswith("match "):
+        return "int64_t"
+    if " matches " in rhs or " matchesnt " in rhs:
+        return "bool"
     if rhs.endswith("as aoc") or (rhs.startswith('"') and rhs.endswith('"')):
         return "const char*"
     if rhs.endswith("as tmf") or rhs in ("true", "false"):
@@ -93,6 +107,88 @@ def infer_c_type(rhs: str) -> str:
     if rhs.endswith("as nun8"):
         return "int8_t"
     return "int64_t"
+
+
+def split_top_level_op(expr: str, op: str) -> tuple[str, str] | None:
+    depth_paren = 0
+    depth_brace = 0
+    in_str = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == '"' and (i == 0 or expr[i - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str:
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren -= 1
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace -= 1
+            elif depth_paren == 0 and depth_brace == 0 and expr.startswith(op, i):
+                prev_ok = i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_")
+                next_ok = (i + len(op) == n) or not (expr[i + len(op)].isalnum or expr[i + len(op)] == "_")
+                if prev_ok and next_ok:
+                    return expr[:i].strip(), expr[i + len(op):].strip()
+        i += 1
+    return None
+
+
+def parse_match_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | None) -> str:
+    m = re.match(r'^match\s+(.+?)\s*\{(.*)$', expr, re.DOTALL)
+    if not m or not m.group(2).rstrip().endswith("}"):
+        raise SyntaxError(f"Malformed match expression: {expr}")
+    target_raw = m.group(1).strip()
+    body = m.group(2).rstrip()[:-1].strip()
+
+    target_is_str = target_raw.startswith('"') and target_raw.endswith('"')
+    target_c, _ = translate_expr(target_raw, css_specs, current_css)
+
+    arms: list[tuple[str, str]] = []
+    for raw_line in body.splitlines():
+        ln = raw_line.strip()
+        if not ln or ln.startswith("//"):
+            continue
+        if ln.endswith(";"):
+            ln = ln[:-1].strip()
+        if "=>" not in ln:
+            raise SyntaxError(f"Malformed match arm: {ln}")
+        pat, arm_expr = ln.split("=>", 1)
+        arms.append((pat.strip(), arm_expr.strip()))
+
+    c_lines = ["({"]
+    if target_is_str:
+        c_lines.append(f"    const char *__mval = {target_c};")
+    else:
+        c_lines.append(f"    int64_t __mval = (int64_t)({target_c});")
+    c_lines.append("    int64_t __mres = 0;")
+
+    first = True
+    default_expr = "0"
+    for pat, arm_expr in arms:
+        arm_c, _ = translate_expr(arm_expr, css_specs, current_css)
+        if pat == "_":
+            default_expr = arm_c
+            continue
+        pat_c, _ = translate_expr(pat, css_specs, current_css)
+        kw = "if" if first else "else if"
+        first = False
+        if target_is_str or (pat.startswith('"') and pat.endswith('"')):
+            cond = f"__spam_matches_str(__mval, {pat_c})"
+        else:
+            cond = f"__spam_matches_num(__mval, (int64_t)({pat_c}))"
+        c_lines.append(f"    {kw} ({cond}) {{ __mres = (int64_t)({arm_c}); }}")
+
+    if first:
+        c_lines.append(f"    __mres = (int64_t)({default_expr});")
+    else:
+        c_lines.append(f"    else {{ __mres = (int64_t)({default_expr}); }}")
+    c_lines.append("    __mres;")
+    c_lines.append("})")
+    return "\n".join(c_lines)
 
 
 def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | None = None) -> tuple[str, bool]:
@@ -103,6 +199,24 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
         return "true", False
     if expr == "false":
         return "false", False
+
+    if expr.startswith("match "):
+        return parse_match_expr(expr, css_specs, current_css), False
+
+    # Equality / inequality: matches / matchesnt
+    for kw, negate in [("matchesnt", True), ("matches", False)]:
+        split = split_top_level_op(expr, kw)
+        if split:
+            lhs, rhs = split
+            cl, _ = translate_expr(lhs, css_specs, current_css)
+            cr, _ = translate_expr(rhs, css_specs, current_css)
+            lsh_str = lhs.startswith('"') and lhs.endswith('"')
+            rsh_str = rhs.startswith('"') and rhs.endswith('"')
+            if lsh_str or rsh_str:
+                call = f"__spam_matches_str({cl}, {cr})"
+            else:
+                call = f"__spam_matches_num((int64_t)({cl}), (int64_t)({cr}))"
+            return (f"!({call})" if negate else call), False
 
     # Instantiation: Name()
     m_new = re.match(r'^(\w+)\(\)$', expr)
@@ -140,7 +254,7 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
         c_inner, _ = translate_expr(inner, css_specs, current_css)
         return f"__spam_num({c_inner})", False
 
-    # Division and modulo (simple binary form: lhs / rhs or lhs % rhs)
+    # Division and modulo
     for op, fn in [("/", "__div_spam"), ("%", "__mod_spam")]:
         if f" {op} " in expr:
             lhs, rhs = expr.split(f" {op} ", 1)
@@ -149,6 +263,22 @@ def translate_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | 
             return f"{fn}({cl}, {cr}, {'true' if is_null else 'false'})", False
 
     return expr, False
+
+
+def parse_step_header(header: str, css_specs: dict[str, CssSpec], current_css: str | None) -> str:
+    # step-by-step (i from A [included] until B [included])
+    m = re.match(
+        r'^(\w+)\s+from\s+(.+?)\s+(included\s+)?until\s(.+?)(?:\s+(included))?$',
+        header.strip(),
+    )
+    if not m:
+        raise SyntaxError(f"Invalid `step-by-step` header: {header}")
+    var, start_raw, inc_start, end_raw, inc_end = m.groups()
+    start_c, _ = translate_expr(start_raw, css_specs, current_css)
+    end_c, _ = translate_expr(end_raw, css_specs, current_css)
+    start_expr = f"({start_c}) + 1" if inc_start else f"({start_c})"
+    cmp_op = "<=" if inc_end else "<"
+    return f"for (int64_t {var} = {start_expr}; {var} {cmp_op} ({end_c}); {var}++)"
 
 
 def check_private_access(stmt: str, css_specs: dict[str, CssSpec], current_css: str | None) -> None:
@@ -183,11 +313,20 @@ def compile_spam_to_c(source: str) -> str:
     main_body: list[str] = []
 
     i = 0
-    mode = "top"  # "top" | "fnc" | "css" | "css_fnc"
-    active_css: CssSpec | None = None
+    scope_stack: list[tuple[str, CssSpec | None, list[str]]] = []
+    # Each entry: (kind, css_spec_or_none, lines_buf)
+    # kind in {"fnc", "css", "css_fnc", "loop"}
     ctor_lines: list[str] = []
-    func_buf: list[str] = []
     css_method_defs: list[str] = []
+    active_css: CssSpec | None = None
+
+    def current_buf() -> list[str]:
+        if scope_stack:
+            return scope_stack[-1][2]
+        return main_body
+
+    def current_indent() -> str:
+        return "    " * (1 + len(scope_stack))
 
     while i < len(lines):
         line = lines[i]
@@ -197,172 +336,172 @@ def compile_spam_to_c(source: str) -> str:
 
         # Start css block: css Name {
         m_css = re.match(r'^css\s+(\w+)\s*\{$', line)
-        if m_css and mode == "top":
+        if m_css and not scope_stack:
             name = m_css.group(1)
             active_css = CssSpec(name=name)
             css_specs[name] = active_css
-            ctor_lines = [
-                f"{name} {name}_new(void) {{",
-                f"    {name} self = {{0}};",
-            ]
+            ctor_lines = [f"{name} {name}_new(void) {{", f"    {name} self = {{0}};"]
             css_method_defs = []
-            mode = "css"
+            scope_stack.append(("css", active_css, ctor_lines))
             continue
 
         # Start function (top-level or inside css)
         m_fn = re.match(r'^fnc\s+(\w+)(?:\s+as\s+(\w+))?\s*\(([^)]*)\)\s*\{$', line)
-        if m_fn and mode in ("top", "css"):
+        if m_fn and (not scope_stack or (len(scope_stack) == 1 and scope_stack[-1][0] == "css")):
             fname, ret_ty, params = m_fn.groups()
             c_ret = {"aoc": "const char*", "tmf": "bool", "nun8": "int8_t"}.get(ret_ty or "", "int64_t")
             c_params = parse_params(params)
-            if mode == "css" and active_css is not None:
+            if scope_stack and scope_stack[-1][0] == "css" and active_css is not None:
                 self_param = f"{active_css.name} *self"
                 full_params = f"{self_param}, {c_params}" if c_params else self_param
-                func_buf = [f"static {c_ret} {active_css.name}_{fname}({full_params}) {{"]
+                buf = [f"static {c_ret} {active_css.name}_{fname}({full_params}) {{"]
                 active_css.methods.append(fname)
-                mode = "css_fnc"
+                scope_stack.append(("css_fnc", active_css, buf))
             else:
-                func_buf = [f"{c_ret} {fname}({c_params}) {{"]
-                mode = "fnc"
+                buf = [f"{c_ret} {fname}({c_params}) {{"]
+                scope_stack.append(("fnc", None, buf))
             continue
 
-        if line == "}" and mode == "fnc":
-            func_buf.append("    return 0;")
-            func_buf.append("}")
-            free_funcs.append("\n".join(func_buf))
-            func_buf = []
-            mode = "top"
+        # Infinite loop: merry-go-round {
+        if re.match(r'^merry-go-round\s*\{$', line):
+            buf = current_buf()
+            buf.append(f"{current_indent()}for (;;) {{")
+            scope_stack.append(("loop", active_css, buf))
             continue
 
-        if line == "}" and mode == "css_fnc" and active_css is not None:
-            func_buf.append("    return 0;")
-            func_buf.append("}")
-            css_method_defs.append("\n".join(func_buf))
-            func_buf = []
-            mode = "css"
+        # Conditional loop: as-long-as (cond) {
+        m_while = re.match(r'^as-long-as\*\((.+)\)\s*\{$', line)
+        if m_while:
+            cond_c, _ = translate_expr(m_while.group(1), css_specs, active_css.name if active_css else None)
+            buf = current_buf()
+            buf.append(f"{current_indent()}while ({cond_c}) {{")
+            scope_stack.append(("loop", active_css, buf))
             continue
 
-        if line == "}" and mode == "css" and active_css is not None:
-            ctor_lines.append("    return self;")
-            ctor_lines.append("}")
+        # Counted loop: step-by-step (...) {
+        m_step = re.match(r'^step-by-step\s*\((.+)\)\s*\{$', line)
+        if m_step:
+            for_hdr = parse_step_header(m_step.group(1), css_specs, active_css.name if active_css else None)
+            buf = current_buf()
+            buf.append(f"{current_indent()}{for_hdr} {{")
+            scope_stack.append(("loop", active_css, buf))
+            continue
 
-            struct_fields = "\n".join(
-                f"    {f.c_type} {f.c_name}; // {f.visibility}" for f in active_css.fields
-            )
-            struct_def = f"typedef struct {active_css.name} {{\n{struct_fields}\n}} {active_css.name};"
-
-            # Emit forward method wrappers for obj.method(...) calls
-            wrappers = []
-            for mname in active_css.methods:
-                wrappers.append(
-                    f"#define {mname}_on_self(s, ...) {active_css.name}_{mname}(s, ##__VA_ARGS__)"
+        # Closing brace
+        if line == "}" and scope_stack:
+            kind, _, buf = scope_stack.pop()
+            if kind == "loop":
+                buf.append(f"{current_indent()}}}")
+            elif kind == "fnc":
+                buf.append("    return 0;")
+                buf.append("}")
+                free_funcs.append("\n".join(buf))
+            elif kind == "css_fnc":
+                buf.append("    return 0;")
+                buf.append("}")
+                css_method_defs.append("\n".join(buf))
+            elif kind == "css" and active_css is not None:
+                ctor_lines.append("    return self;")
+                ctor_lines.append("}")
+                struct_fields = "\n".join(
+                    f"    {f.c_type} {f.c_name}; // {f.visibility}" for f in active_css.fields
                 )
-
-            free_funcs.append(struct_def)
-            free_funcs.extend(wrappers)
-            free_funcs.append("\n".join(ctor_lines))
-            free_funcs.extend(css_method_defs)
-
-            active_css = None
-            ctor_lines = []
-            mode = "top"
+                struct_def = f"typedef struct {active_css.name} {{\n{struct_fields}\n}} {active_css.name};"
+                wrappers = [
+                    f"#define {mname}_on_self(s, ...) {active_css.name}_{mname}(s, ##__VA_ARGS__)"
+                    for mname in active_css.methods
+                ]
+                free_funcs.append(struct_def)
+                free_funcs.extend(wrappers)
+                free_funcs.append("\n".join(ctor_lines))
+                free_funcs.extend(css_method_defs)
+                active_css = None
+                ctor_lines = []
             continue
 
         has_semi = line.endswith(";")
         stmt = line[:-1].strip() if has_semi else line
+        in_css_ctor = bool(scope_stack and scope_stack[-1][0] == "css")
+        in_func = any(k in ("fnc", "css_fnc") for k, _, _ in scope_stack)
+        indent = current_indent()
+        target = current_buf()
+
         check_private_access(stmt, css_specs, active_css.name if active_css else None)
 
-        # Bindings inside css constructor
+        # Bindings with value
         m_bind = re.match(r'^(const|set)\s+(\w+)\s+to\s+(.+)$', stmt)
-        if m_bind and mode == "css" and active_css is not None:
+        if m_bind:
             kw, raw_name, rhs = m_bind.groups()
-            c_name, vis = classify_field_name(raw_name)
+            c_rhs, _ = translate_expr(rhs, css_specs, active_css.name if active_css else None)
             c_type = infer_c_type(rhs)
-            c_rhs, _ = translate_expr(rhs, css_specs, active_css.name)
+            const_kw = "const " if kw == "const" else ""
 
-            if vis == "local":
-                const_kw = "const " if kw == "const" else ""
-                ctor_lines.append(f"    {const_kw}{c_type} {c_name} = {c_rhs};")
-            else:
-                active_css.fields.append(CssField(c_name=c_name, c_type=c_type, visibility=vis))
-                ctor_lines.append(f"    self.{c_name} = {c_rhs};")
+            if in_css_ctor and active_css is not None:
+                c_name, vis = classify_field_name(raw_name)
+                if vis == "local":
+                    target.append(f"{indent}{const_kw}{c_type} {c_name} = {c_rhs};")
+                else:
+                    active_css.fields.append(CssField(c_name=c_name, c_type=c_type, visibility=vis))
+                    target.append(f"{indent}self.{c_name} = {c_rhs};")
+                if not has_semi:
+                    target.append(f"{indent}return self;")
+                continue
+
+            target.append(f"{indent}{const_kw}{c_type} {raw_name} = {c_rhs};")
+            if not scope_stack:
+                if c_type in ("int64_t", "int8_t"):
+                    target.append(f"{indent}__last_assigned = {raw_name}; __has_assigned_num = true;")
+                else:
+                    target.append(f"{indent}__has_assigned_num = false;")
 
             if not has_semi:
-                ctor_lines.append("    return self;")
+                if not scope_stack:
+                    target.append(f"{indent}__has_assigned_num ? (int)__last_assigned : 0;")
+                elif in_func:
+                    target.append(f"{indent}return {raw_name};")
             continue
 
-        # Uninitialized declaration inside css constructor
+        # Uninitialized declaration
         m_uninit = re.match(r'^(const|set)\s+(\w+)\s+as\s+(nun8|tmf|aoc)$', stmt)
-        if m_uninit and mode == "css" and active_css is not None:
+        if m_uninit:
             kw, raw_name, ty = m_uninit.groups()
-            c_name, vis = classify_field_name(raw_name)
             c_type = {"nun8": "int8_t", "tmf": "bool", "aoc": "const char*"}[ty]
             init_val = "(rand() % 2) == 1" if ty == "tmf" else ('""' if ty == "aoc" else "0")
 
-            if vis == "local":
-                ctor_lines.append(f"    {c_type} {c_name} = {init_val};")
-            else:
-                active_css.fields.append(CssField(c_name=c_name, c_type=c_type, visibility=vis))
-                ctor_lines.append(f"    self.{c_name} = {init_val};")
-
-            if not has_semi:
-                ctor_lines.append("    return self;")
-            continue
-
-        # Normal bindings in fnc / css_fnc / top
-        target = func_buf if mode in ("fnc", "css_fnc") else main_body
-        indent = "    "
-
-        if m_bind:
-            kw, name, rhs = m_bind.groups()
-            c_rhs, _ = translate_expr(rhs, css_specs, active_css.name if active_css else None)
-            const_kw = "const " if kw == "const" else ""
-            c_type = infer_c_type(rhs)
-            target.append(f"{indent}{const_kw}{c_type} {name} = {c_rhs};")
-
-            if mode == "top":
-                if c_type in ("int64_t", "int8_t"):
-                    target.append(f"{indent}__last_assigned = {name}; __has_last_assigned_num = true;")
+            if in_css_ctor and active_css is not None:
+                c_name, vis = classify_field_name(raw_name)
+                if vis == "local":
+                    target.append(f"{indent}{c_type} {c_name} = {init_val};")
                 else:
-                    target.append(f"{indent}__has_last_assigned_num = false;")
+                    active_css.fields.append(CssField(c_name=c_name, c_type=c_type, visibility=vis))
+                    target.append(f"{indent}self.{c_name} = {init_val};")
+                if not has_semi:
+                    target.append(f"{indent}return self;")
+                continue
 
-            if not has_semi:
-                if mode == "top":
-                    target.append(f"{indent}return __has_last_assigned_num ? (int)__last_assigned : 0;")
-                else:
-                    target.append(f"{indent}return {name};")
-            continue
-
-        if m_uninit:
-            kw, name, ty = m_uninit.groups()
             const_kw = "const " if kw == "const" else ""
-            if ty == "tmf":
-                target.append(f"{indent}{const_kw}bool {name} = (rand() % 2) == 1;")
-            elif ty == "nun8":
-                target.append(f"{indent}{const_kw}int8_t {name} = 0;")
-            elif ty == "aoc":
-                target.append(f"{indent}{const_kw}const char *{name} = \"\";")
+            target.append(f"{indent}{const_kw}{c_type} {raw_name} = {init_val};")
             if not has_semi:
                 target.append(f"{indent}return 0;")
             continue
 
-        # Plain expression (including method calls & spam)
+        # Plain expression
         c_expr, _ = translate_expr(stmt, css_specs, active_css.name if active_css else None)
-        if mode == "css":
+        if in_css_ctor:
+            target.append(f"{indent}(void)({c_expr});")
             if not has_semi:
-                ctor_lines.append(f"    (void)({c_expr});")
-                ctor_lines.append("    return self;")
-            else:
-                ctor_lines.append(f"    (void)({c_expr});")
+                ctor_lines.append(f"{indent}return self;")
             continue
 
         if not has_semi:
-            if mode == "top":
+            if not scope_stack:
                 target.append(f"{indent}return (int)({c_expr});")
-            else:
+            elif in_func:
                 target.append(f"{indent}return {c_expr};")
+            else:
+                target.append(f"{indent}(void)({c_expr});")
         else:
-            if mode == "top" and "." in stmt:
+            if not scope_stack and "." in stmt:
                 target.append(f"{indent}__last_assigned = ({c_expr}); __has_last_assigned_num = true;")
             else:
                 target.append(f"{indent}(void)({c_expr});")
