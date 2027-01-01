@@ -116,6 +116,20 @@ def preprocess_source(source: str) -> list[str]:
     return merged
 
 
+def brace_delta(text: str) -> int:
+    in_str = False
+    delta = 0
+    for i, ch in enumerate(text):
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str:
+            if ch == "{":
+                delta += 1
+            elif ch == "}":
+                delta -= 1
+    return delta
+
+
 def classify_field_name(raw_name: str) -> tuple[str, str]:
     """
     _x  -> ("x", "public")
@@ -173,7 +187,10 @@ def split_top_level_op(expr: str, op: str) -> tuple[str, str] | None:
 
 
 def parse_match_expr(expr: str, css_specs: dict[str, CssSpec], current_css: str | None) -> str:
-    m = re.match(r'^match\s+(.+?)\s*\{(.*)$', expr, re.DOTALL)
+    cleaned = expr.strip()
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    m = re.match(r'^match\s+(.+?)\s*\{(.*)$', cleaned, re.DOTALL)
     if not m or not m.group(2).rstrip().endswith("}"):
         raise SyntaxError(f"Malformed `match` expression: {expr}")
     target_raw = m.group(1).strip()
@@ -487,8 +504,16 @@ def compile_spam_to_c(source: str) -> str:
                 ctor_lines = []
             continue
 
-        has_semi = line.endswith(";")
-        stmt = line[:-1].strip() if has_semi else line
+        # Collect multi-line block expressions (e.g., `set tag to match i { ... };`)
+        delta = brace_delta(line)
+        while delta > 0 and i < len(lines):
+            next_line = lines[i]
+            i += 1
+            line = f"{line}\n{next_line}"
+            delta += brace_delta(next_line)
+
+        has_semi = line.rstrip().endswith(";")
+        stmt = line.rstrip()[:-1].strip() if has_semi else line.strip()
         in_css_ctor = bool(scope_stack and scope_stack[-1][0] == "css")
         in_func = any(k in ("fnc", "css_fnc") for k, _, _ in scope_stack)
         indent = current_indent()
@@ -497,7 +522,7 @@ def compile_spam_to_c(source: str) -> str:
         check_private_access(stmt, css_specs, active_css.name if active_css else None)
 
         # Binding with value
-        m_bind = re.match(r'^(const|set)\s+(\w+)\s+to\s+(.+)$', stmt)
+        m_bind = re.match(r'^(const|set)\s+(\w+)\s+to\s+(.+)$', stmt, re.DOTALL)
         if m_bind:
             kw, raw_name, rhs = m_bind.groups()
             c_rhs, _ = translate_expr(rhs, css_specs, active_css.name if active_css else None)
